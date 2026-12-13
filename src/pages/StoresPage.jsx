@@ -1,12 +1,16 @@
 import React, { useState, useEffect } from 'react';
 import { useStores } from '../hooks/useStores';
+import { useOrders } from '../hooks/useOrders';
+import { useProducts } from '../hooks/useProducts';
 import api from '../services/api';
 import { formatNumberWithSpaces, parseNumberFromSpaces } from '../utils/format';
-import { Search, Plus, UserPlus, Phone, DollarSign, Calendar, AlertTriangle, FileText, X, Trash2, Pencil, Send } from 'lucide-react';
+import { Search, Plus, UserPlus, Phone, DollarSign, Calendar, AlertTriangle, FileText, X, Trash2, Pencil, Send, RotateCcw } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 export const StoresPage = () => {
   const { stores, overdueStores, fetchStores, fetchOverdueStores, addStore, getStoreOrders, deleteStore, updateStore, addStorePayment, getStorePayments, sendStoreReminder } = useStores();
+  const { returnOrder, loading: returnLoading } = useOrders();
+  const { fetchProducts } = useProducts();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [showAddForm, setShowAddForm] = useState(false);
@@ -24,6 +28,13 @@ export const StoresPage = () => {
   const [paymentDiscount, setPaymentDiscount] = useState('0'); // Chegirma
   const [paymentMethod, setPaymentMethod] = useState('CASH'); // 'CASH' or 'CARD'
   const [paymentNote, setPaymentNote] = useState('');
+
+  // Return (Vozvrat) Modal states
+  const [showReturnModal, setShowReturnModal] = useState(false);
+  const [selectedOrderForReturn, setSelectedOrderForReturn] = useState(null);
+  const [returnQuantities, setReturnQuantities] = useState({});
+  const [returnReason, setReturnReason] = useState("Sifatsiz / Yaroqsiz");
+  const [customReturnReason, setCustomReturnReason] = useState('');
 
   const [name, setName] = useState('');
   const [ownerName, setOwnerName] = useState('');
@@ -224,6 +235,117 @@ export const StoresPage = () => {
 
   // Check if store is overdue based on overdueStores list
   const getIsOverdue = (storeId) => overdueStores.some(s => s.id === storeId);
+
+  const handleOpenReturnModal = (order) => {
+    const initialQtys = {};
+    order.items?.forEach((item) => {
+      const avail = Math.max(0, Number(item.quantity) - Number(item.returnedQuantity || 0));
+      initialQtys[item.id] = avail > 0 && order.items.length === 1 ? 1 : 0;
+    });
+    setSelectedOrderForReturn(order);
+    setReturnQuantities(initialQtys);
+    setReturnReason("Sifatsiz / Yaroqsiz");
+    setCustomReturnReason('');
+    setShowReturnModal(true);
+  };
+
+  const handleReturnQtyChange = (orderItemId, value, maxQty) => {
+    const parsed = Math.max(0, Math.min(maxQty, parseInt(value || '0', 10) || 0));
+    setReturnQuantities((prev) => ({ ...prev, [orderItemId]: parsed }));
+  };
+
+  const handleReturnAll = () => {
+    if (!selectedOrderForReturn) return;
+    const allQtys = {};
+    selectedOrderForReturn.items?.forEach((item) => {
+      allQtys[item.id] = Math.max(0, Number(item.quantity) - Number(item.returnedQuantity || 0));
+    });
+    setReturnQuantities(allQtys);
+  };
+
+  const getReturnPreview = () => {
+    if (!selectedOrderForReturn) return { totalReturn: 0, debtReduced: 0, cashRefunded: 0, selectedCount: 0 };
+    const order = selectedOrderForReturn;
+    const rawSubtotal = Number(order.subtotal || 0);
+    const orderSubtotal = rawSubtotal > 0
+      ? rawSubtotal
+      : (order.items?.reduce((s, i) => s + Number(i.totalPrice || 0), 0) || 0);
+    const orderDiscount = Number(order.discountAmount || 0);
+    const discountRatio = orderSubtotal > 0 ? Math.min(1, orderDiscount / orderSubtotal) : 0;
+
+    let selectedCount = 0;
+    let sumReturn = 0;
+
+    const allFullyReturned = order.items?.every((item) => {
+      const reqQty = Number(returnQuantities[item.id] || 0);
+      const already = Number(item.returnedQuantity || 0);
+      return (already + reqQty) >= Number(item.quantity);
+    });
+
+    order.items?.forEach((item) => {
+      const qty = Number(returnQuantities[item.id] || 0);
+      if (qty > 0) {
+        selectedCount++;
+        sumReturn += Math.round(Number(item.price || 0) * qty * (1 - discountRatio));
+      }
+    });
+
+    const currentTotal = Number(order.totalAmount || 0);
+    const totalReturn = allFullyReturned ? currentTotal : Math.min(currentTotal, sumReturn);
+    const currentDebt = Number(order.debtAmount || 0);
+    const debtReduced = Math.min(totalReturn, currentDebt);
+    const cashRefunded = Math.max(0, totalReturn - debtReduced);
+
+    return { totalReturn, debtReduced, cashRefunded, selectedCount };
+  };
+
+  const handleReturnSubmit = async (e) => {
+    e.preventDefault();
+    if (!selectedOrderForReturn) return;
+
+    const itemsToReturn = Object.entries(returnQuantities)
+      .filter(([, qty]) => Number(qty) > 0)
+      .map(([orderItemId, quantity]) => ({ orderItemId, quantity: Number(quantity) }));
+
+    if (itemsToReturn.length === 0) {
+      toast.error("Kamida bitta mahsulotdan qaytariladigan miqdorni kiriting!");
+      return;
+    }
+
+    const finalReason = returnReason === 'Boshqa'
+      ? (customReturnReason.trim() || "Boshqa sabab")
+      : returnReason;
+
+    const res = await returnOrder(selectedOrderForReturn.id, {
+      reason: finalReason,
+      items: itemsToReturn,
+    });
+
+    if (res.success) {
+      toast.success("Vozvrat muvaffaqiyatli amalga oshirildi!");
+      setShowReturnModal(false);
+      setSelectedOrderForReturn(null);
+
+      // Refresh CRM, Ombor, and Tahlil
+      if (selectedStore) {
+        const [orders, payments] = await Promise.all([
+          getStoreOrders(selectedStore.id),
+          getStorePayments(selectedStore.id),
+        ]);
+        setStoreOrders(orders);
+        setStorePayments(payments);
+        if (res.order?.store) {
+          setSelectedStore((prev) => prev ? { ...prev, currentDebt: res.order.store.currentDebt } : prev);
+        }
+      }
+      fetchStores();
+      fetchOverdueStores();
+      fetchProducts();
+      window.dispatchEvent(new CustomEvent('order-returned'));
+    } else {
+      toast.error(res.error || "Vozvrat qilishda xatolik yuz berdi");
+    }
+  };
 
   // Calculate real remaining payment days dynamically
   // Always derived from lastOrderCreatedAt + store.paymentDays so that
@@ -594,40 +716,81 @@ export const StoresPage = () => {
 
                         {/* Items details list */}
                         <div className="bg-slate-50/30 dark:bg-slate-950/30 rounded-lg p-2 space-y-1 text-xs">
-                          {order.items?.map(item => (
-                            <div key={item.id} className="flex justify-between text-slate-700 dark:text-gray-300">
-                              <span>{item.product?.name} ({item.quantity} {item.unitType})</span>
-                              <span className="font-mono">{Number(item.totalPrice).toLocaleString()} s.</span>
-                            </div>
-                          ))}
+                          {order.items?.map(item => {
+                            const returnedQty = Number(item.returnedQuantity || 0);
+                            return (
+                              <div key={item.id} className="flex justify-between items-center text-slate-700 dark:text-gray-300 gap-2">
+                                <span>
+                                  {item.product?.name} ({item.quantity} {item.unitType})
+                                  {returnedQty > 0 && (
+                                    <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-400 font-semibold">
+                                      Qaytarilgan: {returnedQty}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="font-mono shrink-0">{Number(item.totalPrice).toLocaleString()} s.</span>
+                              </div>
+                            );
+                          })}
                         </div>
+
+                        {order.returns && order.returns.length > 0 && (
+                          <div className="bg-orange-500/5 border border-orange-500/20 rounded-lg p-2 space-y-1 text-[11px]">
+                            <div className="font-semibold text-orange-400">Vozvratlar tarixi:</div>
+                            {order.returns.map((ret) => (
+                              <div key={ret.id} className="flex justify-between text-slate-600 dark:text-gray-400">
+                                <span>{new Date(ret.createdAt).toLocaleDateString()} — {ret.reason || 'Qaytarilgan'}</span>
+                                <span className="font-mono text-orange-400 font-semibold">-{Number(ret.totalAmount).toLocaleString()} s.</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
 
                         <div className="flex justify-between items-center pt-2 border-t border-slate-200 dark:border-white/5 text-xs">
                            <div className="space-y-1">
                              <div>Jami: <span className="font-bold text-slate-900 dark:text-white">{Number(order.totalAmount).toLocaleString()} s.</span></div>
                              <div>Sof Foyda: <span className="font-bold text-emerald-400">{Number(order.items?.reduce((total, item) => {
+                               const origQty = Number(item.quantity || 0);
+                               const effectiveQty = Math.max(0, origQty - Number(item.returnedQuantity || 0));
+                               if (effectiveQty <= 0) return total;
                                const qtyInPieces = item.unitType === 'BOX' 
-                                 ? item.quantity * (item.product?.quantityInBox || 1)
-                                 : item.quantity;
+                                 ? effectiveQty * (item.product?.quantityInBox || 1)
+                                 : effectiveQty;
                                const cost = qtyInPieces * Number(item.product?.costPrice || 0);
-                               const sale = Number(item.totalPrice);
+                               const sale = origQty > 0 ? Math.round(Number(item.totalPrice) * (effectiveQty / origQty)) : 0;
                                return total + (sale - cost);
                              }, 0) || 0).toLocaleString()} s.</span></div>
                              <div>Qarz: <span className={`font-semibold ${order.debtAmount > 0 ? 'text-red-400' : 'text-slate-500 dark:text-gray-400'}`}>{Number(order.debtAmount).toLocaleString()} s.</span></div>
                            </div>
 
-                          <div className="text-right space-y-1">
+                          <div className="text-right space-y-1.5">
                             <div className="text-slate-500 dark:text-gray-400">Sotuvchi: <span className="text-slate-700 dark:text-gray-300 font-medium">{order.createdBy?.name || order.createdBy?.username || 'Admin'}</span></div>
                             <div className="text-slate-500 dark:text-gray-400">Muddat: <span className={isOrderOverdue ? 'text-red-400 font-bold' : 'text-slate-700 dark:text-gray-300'}>{new Date(order.dueDate).toLocaleDateString()}</span></div>
-                            <span className={`inline-block text-[10px] px-2 py-0.5 rounded-full font-bold uppercase ${
-                              order.status === 'PAID' 
-                                ? 'bg-green-500/20 text-green-400 border border-green-500/30' 
-                                : order.status === 'PARTIALLY_PAID'
-                                  ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
-                                  : 'bg-red-500/20 text-red-400 border border-red-500/30'
-                            }`}>
-                              {order.status}
-                            </span>
+                            <div className="flex items-center justify-end gap-2">
+                              <span className={`inline-block text-[10px] px-2 py-0.5 rounded-full font-bold uppercase ${
+                                order.status === 'PAID' 
+                                  ? 'bg-green-500/20 text-green-400 border border-green-500/30' 
+                                  : order.status === 'PARTIALLY_PAID'
+                                    ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
+                                    : order.status === 'RETURNED'
+                                      ? 'bg-slate-500/20 text-slate-400 border border-slate-500/30'
+                                      : order.status === 'PARTIALLY_RETURNED'
+                                        ? 'bg-orange-500/20 text-orange-400 border border-orange-500/30'
+                                        : 'bg-red-500/20 text-red-400 border border-red-500/30'
+                              }`}>
+                                {order.status}
+                              </span>
+                              {order.status !== 'CANCELLED' && order.status !== 'RETURNED' && order.items?.some(i => Number(i.quantity) - Number(i.returnedQuantity || 0) > 0) && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenReturnModal(order)}
+                                  className="inline-flex items-center gap-1 text-[10px] px-2.5 py-1 rounded-lg font-bold bg-orange-500/15 hover:bg-orange-500/25 text-orange-400 border border-orange-500/30 transition cursor-pointer"
+                                >
+                                  <RotateCcw size={11} />
+                                  <span>Qaytarish</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -643,26 +806,36 @@ export const StoresPage = () => {
                     <span>To'lovlar tarixi mavjud emas</span>
                   </div>
                 ) : (
-                  storePayments.map((payment) => (
-                    <div key={payment.id} className="glass-card rounded-xl p-4 border border-slate-200 dark:border-white/5 flex justify-between items-center text-xs">
-                      <div>
-                        <div className="font-semibold text-slate-900 dark:text-white">To'lov summasi: <span className="text-emerald-400 font-bold">{Number(payment.amount).toLocaleString()} s.</span></div>
-                        <div className="text-slate-500 dark:text-gray-500 mt-1 flex items-center">
-                          <span className={`inline-block text-[9px] px-1.5 py-0.5 rounded font-bold uppercase mr-2 ${
-                            payment.paymentMethod === 'CASH' 
-                              ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/20' 
-                              : 'bg-blue-500/20 text-blue-400 border border-blue-500/20'
-                          }`}>
-                            {payment.paymentMethod === 'CASH' ? '💵 Naqd' : '💳 Karta'}
-                          </span>
-                          {payment.note && <span className="text-slate-500 dark:text-gray-400 italic">Izoh: {payment.note}</span>}
+                  storePayments.map((payment) => {
+                    const isReturnRefund = payment.type === 'RETURN_REFUND';
+                    return (
+                      <div key={payment.id} className="glass-card rounded-xl p-4 border border-slate-200 dark:border-white/5 flex justify-between items-center text-xs">
+                        <div>
+                          <div className="font-semibold text-slate-900 dark:text-white">
+                            {isReturnRefund ? 'Vozvrat qaytimi: ' : "To'lov summasi: "}
+                            <span className={`font-bold ${isReturnRefund ? 'text-orange-400' : 'text-emerald-400'}`}>
+                              {Number(payment.amount).toLocaleString()} s.
+                            </span>
+                          </div>
+                          <div className="text-slate-500 dark:text-gray-500 mt-1 flex items-center">
+                            <span className={`inline-block text-[9px] px-1.5 py-0.5 rounded font-bold uppercase mr-2 ${
+                              isReturnRefund
+                                ? 'bg-orange-500/20 text-orange-400 border border-orange-500/20'
+                                : payment.paymentMethod === 'CASH' 
+                                  ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/20' 
+                                  : 'bg-blue-500/20 text-blue-400 border border-blue-500/20'
+                            }`}>
+                              {isReturnRefund ? '🔄 Vozvrat (Naqd)' : payment.paymentMethod === 'CASH' ? '💵 Naqd' : '💳 Karta'}
+                            </span>
+                            {payment.note && <span className="text-slate-500 dark:text-gray-400 italic">Izoh: {payment.note}</span>}
+                          </div>
+                        </div>
+                        <div className="text-right text-slate-500 dark:text-gray-400">
+                          {new Date(payment.createdAt).toLocaleString()}
                         </div>
                       </div>
-                      <div className="text-right text-slate-500 dark:text-gray-400">
-                        {new Date(payment.createdAt).toLocaleString()}
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )
               )}
             </div>
@@ -894,6 +1067,153 @@ export const StoresPage = () => {
           </div>
         </div>
       )}
+
+      {/* Order Return (Vozvrat) Modal Overlay */}
+      {showReturnModal && selectedOrderForReturn && (() => {
+        const preview = getReturnPreview();
+        return (
+          <div className="fixed inset-0 bg-black/85 backdrop-blur-sm z-[60] flex items-center justify-center p-4">
+            <div className="glass-panel border-slate-200 dark:border-white/10 max-w-lg w-full rounded-2xl p-6 relative flex flex-col max-h-[90vh]">
+              <button
+                type="button"
+                onClick={() => setShowReturnModal(false)}
+                className="absolute top-4 right-4 text-slate-500 dark:text-gray-400 hover:text-slate-900 dark:text-white"
+              >
+                <X size={20} />
+              </button>
+
+              <div className="flex items-center space-x-2 mb-4">
+                <div className="bg-orange-500/20 p-2 rounded-xl text-orange-400">
+                  <RotateCcw size={18} />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white">Mahsulot Qaytarish (Vozvrat)</h2>
+                  <p className="text-xs text-slate-500 dark:text-gray-400">
+                    Buyurtma #{selectedOrderForReturn.id.slice(0, 8)} • {selectedStore?.name}
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={handleReturnSubmit} className="flex flex-col flex-1 min-h-0 space-y-4">
+                <div className="flex justify-between items-center text-xs">
+                  <span className="text-slate-500 dark:text-gray-400 font-semibold">Qaytariladigan mahsulotlar:</span>
+                  <button
+                    type="button"
+                    onClick={handleReturnAll}
+                    className="text-orange-400 hover:text-orange-300 font-semibold cursor-pointer"
+                  >
+                    Barchasini tanlash
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 max-h-[40vh]">
+                  {selectedOrderForReturn.items?.map((item) => {
+                    const availableQty = Math.max(0, Number(item.quantity) - Number(item.returnedQuantity || 0));
+                    const currentVal = Number(returnQuantities[item.id] || 0);
+                    if (availableQty <= 0) return null;
+
+                    return (
+                      <div key={item.id} className="bg-slate-50/50 dark:bg-slate-900/60 border border-slate-200 dark:border-white/5 rounded-xl p-3 flex items-center justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                            {item.product?.name || 'Mahsulot'}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-gray-400 mt-0.5">
+                            Mavjud: <span className="font-semibold text-slate-700 dark:text-gray-300">{availableQty} {item.unitType === 'BOX' ? 'quti' : 'dona'}</span> • {Number(item.price).toLocaleString()} s.
+                          </div>
+                        </div>
+
+                        <div className="flex items-center space-x-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleReturnQtyChange(item.id, currentVal - 1, availableQty)}
+                            className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-900 dark:text-white font-bold text-sm flex items-center justify-center cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <input
+                            type="number"
+                            min={0}
+                            max={availableQty}
+                            value={currentVal}
+                            onChange={(e) => handleReturnQtyChange(item.id, e.target.value, availableQty)}
+                            className="w-14 text-center bg-white dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg py-1 text-xs font-mono font-bold text-slate-900 dark:text-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleReturnQtyChange(item.id, currentVal + 1, availableQty)}
+                            className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-900 dark:text-white font-bold text-sm flex items-center justify-center cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-2">
+                  <label className="text-xs text-slate-500 dark:text-gray-400 block font-semibold">Qaytarish sababi:</label>
+                  <select
+                    value={returnReason}
+                    onChange={(e) => setReturnReason(e.target.value)}
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 rounded-xl p-2.5 text-xs text-slate-900 dark:text-white focus:ring-orange-500"
+                  >
+                    <option value="Sifatsiz / Yaroqsiz">Sifatsiz / Yaroqsiz</option>
+                    <option value="Mijoz fikridan qaytdi">Mijoz fikridan qaytdi</option>
+                    <option value="Noto'g'ri mahsulot ketgan">Noto'g'ri mahsulot ketgan</option>
+                    <option value="Ortiqcha buyurtma">Ortiqcha buyurtma</option>
+                    <option value="Boshqa">Boshqa sabab...</option>
+                  </select>
+                  {returnReason === 'Boshqa' && (
+                    <input
+                      type="text"
+                      placeholder="Sababni yozing..."
+                      value={customReturnReason}
+                      onChange={(e) => setCustomReturnReason(e.target.value)}
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 rounded-xl p-2.5 text-xs text-slate-900 dark:text-white"
+                    />
+                  )}
+                </div>
+
+                <div className="bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200 dark:border-white/10 rounded-xl p-3 space-y-1.5 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-slate-500 dark:text-gray-400">Jami qaytarish summasi:</span>
+                    <span className="font-bold text-orange-400 font-mono">{preview.totalReturn.toLocaleString()} so'm</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500 dark:text-gray-400">Do'kon qarzidan ayriladi:</span>
+                    <span className="font-semibold text-emerald-400 font-mono">{preview.debtReduced.toLocaleString()} so'm</span>
+                  </div>
+                  {preview.cashRefunded > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-500 dark:text-gray-400">Kassadan naqd qaytariladi:</span>
+                      <span className="font-semibold text-red-400 font-mono">{preview.cashRefunded.toLocaleString()} so'm</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowReturnModal(false)}
+                    className="flex-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-white font-bold py-2.5 rounded-xl text-xs transition cursor-pointer"
+                  >
+                    Bekor qilish
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={returnLoading || preview.selectedCount === 0}
+                    className="flex-1 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white font-bold py-2.5 rounded-xl text-xs transition cursor-pointer shadow-lg shadow-orange-500/20"
+                  >
+                    {returnLoading ? 'Saqlanmoqda...' : 'Vozvratni tasdiqlash'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

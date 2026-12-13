@@ -136,7 +136,15 @@ export const AnalyticsPage = () => {
       fetchReport(true);
     }, 10000);
 
-    return () => clearInterval(intervalId);
+    const handleOrderReturned = () => {
+      fetchReport(true);
+    };
+    window.addEventListener('order-returned', handleOrderReturned);
+
+    return () => {
+      clearInterval(intervalId);
+      window.removeEventListener('order-returned', handleOrderReturned);
+    };
   }, [period]);
 
   const fetchPurchases = async () => {

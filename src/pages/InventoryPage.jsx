@@ -182,6 +182,12 @@ export const InventoryPage = () => {
     fetchProducts();
     loadCategories();
     loadSuppliers();
+
+    const handleOrderReturned = () => {
+      fetchProducts();
+    };
+    window.addEventListener('order-returned', handleOrderReturned);
+    return () => window.removeEventListener('order-returned', handleOrderReturned);
   }, [fetchProducts]);
 
   const loadCategories = async () => {

@@ -31,6 +31,13 @@ export const POSPage = () => {
   const [successOrder, setSuccessOrder] = useState(null);
   const [previewProduct, setPreviewProduct] = useState(null);
   const [activeMobileTab, setActiveMobileTab] = useState('catalog'); // 'catalog' or 'cart'
+  const isSubmittingRef = useRef(false);
+  const idempotencyKeyRef = useRef(null);
+
+  // Reset idempotency key whenever cart or checkout inputs change
+  useEffect(() => {
+    idempotencyKeyRef.current = null;
+  }, [cart, selectedStoreId, paidAmount, discountType, discountValue]);
 
   useEffect(() => {
     const handleToggle = () => {
@@ -191,6 +198,10 @@ export const POSPage = () => {
 
   // Submit transaction checkout
   const handleCheckout = async () => {
+    if (isSubmittingRef.current || checkoutLoading) {
+      return;
+    }
+
     if (!selectedStoreId) {
       toast.error('Iltimos, avval do\'konni tanlang!');
       return;
@@ -210,31 +221,44 @@ export const POSPage = () => {
       }
     }
 
-    const orderPayload = {
-      storeId: selectedStoreId,
-      paidAmount: parseNumberFromSpaces(String(paidAmount)),
-      discountType,
-      discountValue: parseNumberFromSpaces(String(discountValue)),
-      items: cart.map(item => ({
-        productId: item.productId,
-        quantity: item.quantity,
-        unitType: item.unitType,
-      })),
-    };
+    isSubmittingRef.current = true;
+    try {
+      if (!idempotencyKeyRef.current) {
+        idempotencyKeyRef.current = (typeof crypto !== 'undefined' && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      }
 
-    const res = await createOrder(orderPayload);
-    if (res.success) {
-      setSuccessOrder(res.order);
-      setCart([]);
-      setPaidAmount('');
-      setDiscountValue('');
-      setDiscountType('FIXED');
-      setSelectedStoreId('');
-      fetchProducts(); // Refresh stocks
-      fetchStores(); // Refresh debts
-      toast.success("Yuk xati muvaffaqiyatli rasmiylashtirildi!");
-    } else {
-      toast.error(`Xatolik yuz berdi: ${res.error}`);
+      const orderPayload = {
+        storeId: selectedStoreId,
+        paidAmount: parseNumberFromSpaces(String(paidAmount)),
+        discountType,
+        discountValue: parseNumberFromSpaces(String(discountValue)),
+        idempotencyKey: idempotencyKeyRef.current,
+        items: cart.map(item => ({
+          productId: item.productId,
+          quantity: item.quantity,
+          unitType: item.unitType,
+        })),
+      };
+
+      const res = await createOrder(orderPayload);
+      if (res.success) {
+        idempotencyKeyRef.current = null;
+        setSuccessOrder(res.order);
+        setCart([]);
+        setPaidAmount('');
+        setDiscountValue('');
+        setDiscountType('FIXED');
+        setSelectedStoreId('');
+        fetchProducts(); // Refresh stocks
+        fetchStores(); // Refresh debts
+        toast.success("Yuk xati muvaffaqiyatli rasmiylashtirildi!");
+      } else {
+        toast.error(`Xatolik yuz berdi: ${res.error}`);
+      }
+    } finally {
+      isSubmittingRef.current = false;
     }
   };
 
